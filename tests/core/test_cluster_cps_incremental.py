@@ -89,13 +89,13 @@ def test_incremental_state_follows_the_moves(model, parity):
 
 def test_state_of_another_operator_is_not_used():
     """A measurement operator with another layout gets the default ratios."""
-    H, O = _model("site flips (TFIM)"), _model("edge flips (XXZ)")
+    H, op = _model("site flips (TFIM)"), _model("edge flips (XXZ)")
     guide = _scaled(_guide(True))
     x = jnp.asarray(np.random.default_rng(2).choice([-1.0, 1.0], L), jnp.float32)
     state = guide.init_state(x, guide.build_cache(H))
     np.testing.assert_array_equal(
-        np.asarray(guide.log_diff_from_operator(x, O, guide.build_cache(O), state=state)),
-        np.asarray(guide.log_diff_from_operator(x, O, guide.build_cache(O))))
+        np.asarray(guide.log_diff_from_operator(x, op, guide.build_cache(op), state=state)),
+        np.asarray(guide.log_diff_from_operator(x, op, guide.build_cache(op))))
 
 
 def test_default_guide_is_unchanged(tmp_path):
