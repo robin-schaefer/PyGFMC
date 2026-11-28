@@ -4,7 +4,7 @@ The core suite checks the building blocks of PyGFMC against exact results:
 that every Hamiltonian's rate tensor reproduces the true matrix, that the
 estimators, the forward-walking bookkeeping and the HDF5 storage are exact,
 that the three propagators agree, and that the guides, the multi-device path
-and user-defined operators and guides work end to end. It has 587 tests, runs in
+and user-defined operators and guides work end to end. It has <span style="color:red">~~587~~ 601</span> tests, runs in
 about 30 minutes on one CPU and should be run after every change.
 
 ```bash
@@ -57,6 +57,22 @@ Fast negative tests for the benchmark scoring and the committed external-referen
 | `test_reference_bytes_and_normalization_are_pinned` | 2 | A changed file hash or normalization string in the manifest is rejected. |
 | `test_rk_assertions_check_all_windows_and_signed_observables` | 4 | The RK-point benchmark passes on the reference values and fails on a nonzero energy at the smallest window or a sign-flipped observable. |
 | `test_missing_requested_reference_fails_not_skips` | 3 | With the benchmark requested, a missing reference file fails each of the three suites instead of skipping. |
+
+<span style="color:red">
+
+### `test_cluster_cps_incremental.py` (14 cases)
+
+`ClusterCPS(..., incremental=True)` on the L = 8 chain with two cluster groups (3-site clusters with a mirror symmetry and one table, 4-site clusters with one table each), for a transverse-field Ising, an XXZ and a mixed model.
+
+| Test | Cases | What it checks |
+|---|---|---|
+| `test_spin_half_move_matches_generate_state` | 3 | `SpinHalf.move` added to `config` gives `generate_state` for every transition. |
+| `test_incremental_state_follows_the_moves` | 6 | After 300 random moves (with and without parity) the cluster indices equal a rebuild exactly, the site- and edge-flip ratios within 1e-4, and the ratios equal those of the default path and of `log_psi` on the successors. |
+| `test_state_of_another_operator_is_not_used` | 1 | A state passed with an operator of another layout is ignored: the default ratios come back. |
+| `test_default_guide_is_unchanged` | 1 | `incremental=False` keeps the pytree, content hash, cache (no `inc_*` tables) and HDF5 file of a guide built without the flag; the flag survives save/load and the pytree. |
+| `test_incremental_mode_needs_the_incremental_cache` | 1 | `init_state` with the cache of a default guide raises `ValueError`. |
+| `test_gfmc_matches_ed_in_the_incremental_mode` | 2 | A short GFMC run in the incremental mode reproduces the exact ground-state energy within 0.01 per site (TFIM and XXZ chains). |
+</span>
 
 ### `test_diag_offdiag_consistency.py` (4 cases)
 
@@ -189,7 +205,7 @@ Identity-operator checks of the forward-walking pure estimator; the forward walk
 
 ### `test_io_hdf5.py` (40 cases, 1 marked `slow`)
 
-write_to_HDF5 / run_from_HDF5 / evaluate_observables: the per-run storage format.
+write_to_HDF5 / run_from_HDF5 / evaluate_observables — the per-run storage format.
 
 | Test | Cases | What it checks |
 |---|---|---|

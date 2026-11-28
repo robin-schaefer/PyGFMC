@@ -166,6 +166,14 @@ class ClusterCPSGroupCache(NamedTuple):
     the ``site_*``/``pair_*`` arrays list, per flipped site / operator edge,
     the affected patches, their table ids and the ``2^slot`` of each flipped
     site in them (0 at padding).
+
+    The ``inc_*`` fields are built only for a guide in the incremental mode
+    (None otherwise): ``inc_site`` has length 1 when the operator has site
+    flips and 0 when not; ``inc_edge`` lists, per patch, the operator edges
+    with at least one site in it (padded with edge 0), ``inc_edge_si`` /
+    ``inc_edge_sj`` their two sites and ``inc_edge_pi`` / ``inc_edge_pj``
+    the ``2^slot`` of each site in the patch (0 when the site lies outside
+    it, and at padding).
     """
     amp_full: jnp.ndarray
     site_patch: jnp.ndarray
@@ -175,6 +183,12 @@ class ClusterCPSGroupCache(NamedTuple):
     pair_type: jnp.ndarray
     pair_pow_i: jnp.ndarray
     pair_pow_j: jnp.ndarray
+    inc_site: Optional[jnp.ndarray] = None
+    inc_edge: Optional[jnp.ndarray] = None
+    inc_edge_si: Optional[jnp.ndarray] = None
+    inc_edge_sj: Optional[jnp.ndarray] = None
+    inc_edge_pi: Optional[jnp.ndarray] = None
+    inc_edge_pj: Optional[jnp.ndarray] = None
 
 
 class ClusterCPSCache(NamedTuple):
@@ -313,6 +327,16 @@ class ClusterCPS:
               kept as ``guide.seed`` (``None`` on a guide rebuilt from its
               pytree, e.g. after training).
         dtype: JAX dtype for amplitude arrays.
+        incremental: carry per walker the patch indices and the log-ratios of
+            every site flip and edge flip of the Hamiltonian through the run,
+            and after each move update only the patches containing a moved
+            site (their terms before and after the move; the difference is
+            added to the ratios of their sites and edges), instead of
+            recomputing all patch indices and all ratios at every rate
+            evaluation.  Needs ``hamiltonian.move``.  The state is rebuilt
+            every 100 chain steps, so float rounding cannot accumulate.  The
+            run is then no longer bit-identical to the default; the physics
+            is unchanged.
 
     Attributes: ``groups`` (tuple of :class:`ClusterCPSGroup`), ``n_groups``,
     ``N`` (largest site index + 1), ``n_params``.
@@ -328,7 +352,7 @@ class ClusterCPS:
     """
 
     def __init__(self, groups, amplitudes=None, init="zero", seed=None,
-                 dtype=jnp.float32):
+                 dtype=jnp.float32, incremental=False):
         # a bare (n_patches, m) array is a one-group spec with the defaults
         arr = np.asarray(groups, dtype=object) if isinstance(groups, (list, tuple)) else np.asarray(groups)
         if not isinstance(groups, (list, tuple)) and arr.ndim == 2:
@@ -410,6 +434,7 @@ class ClusterCPS:
 
         self.groups = tuple(groups)
         self.dtype = dtype
+        self.incremental = bool(incremental)
         self.n_groups = len(groups)
         self.N = max(int(np.asarray(g.clusters).max()) for g in groups) + 1
 
@@ -520,6 +545,9 @@ class ClusterCPS:
                 pair_pow_j = np.zeros((0, 0), dtype=np.int32)
 
             amp_full = jnp.take(group.amplitudes, group.idx_to_param, axis=1)
+            inc = {}
+            if self.incremental:
+                inc = self._incremental_tables(nbh, ei, ej, op.n_hx_static > 0)
             caches.append(ClusterCPSGroupCache(
                 amp_full=amp_full,
                 site_patch=jnp.asarray(site_patch, dtype=jnp.int32),
@@ -529,12 +557,125 @@ class ClusterCPS:
                 pair_type=jnp.asarray(pair_type, dtype=jnp.int32),
                 pair_pow_i=jnp.asarray(pair_pow_i, dtype=jnp.int32),
                 pair_pow_j=jnp.asarray(pair_pow_j, dtype=jnp.int32),
+                **inc,
             ))
 
         return ClusterCPSCache(groups=tuple(caches))
 
 
-    def log_diff_from_operator(self, config, op, cache=None):
+    # ── incremental mode (the per-walker state) ─────────────────────────
+    @staticmethod
+    def _incremental_tables(nbh, ei, ej, has_sites):
+        """The ``inc_*`` fields of :class:`ClusterCPSGroupCache` for patches
+        ``nbh`` and operator edges ``(ei, ej)``."""
+        n_patches = nbh.shape[0]
+        slot = [{int(x): k for k, x in enumerate(row)} for row in nbh]
+        lists = [[] for _ in range(n_patches)]
+        if len(ei):
+            site_to_patches = {}
+            for p, row in enumerate(nbh):
+                for x in row:
+                    site_to_patches.setdefault(int(x), []).append(p)
+            for e, (a, b) in enumerate(zip(ei, ej)):
+                for p in sorted(set(site_to_patches.get(int(a), []))
+                                | set(site_to_patches.get(int(b), []))):
+                    lists[p].append(e)
+        k = max((len(x) for x in lists), default=0)
+        edge, si, sj, pi, pj = (np.zeros((n_patches, k), np.int32) for _ in range(5))
+        for p, es in enumerate(lists):
+            for c, e in enumerate(es):
+                a, b = int(ei[e]), int(ej[e])
+                edge[p, c], si[p, c], sj[p, c] = e, a, b
+                pi[p, c] = (1 << slot[p][a]) if a in slot[p] else 0
+                pj[p, c] = (1 << slot[p][b]) if b in slot[p] else 0
+        return dict(inc_site=jnp.zeros((1 if has_sites else 0,), jnp.int32),
+                    inc_edge=jnp.asarray(edge), inc_edge_si=jnp.asarray(si),
+                    inc_edge_sj=jnp.asarray(sj), inc_edge_pi=jnp.asarray(pi),
+                    inc_edge_pj=jnp.asarray(pj))
+
+    def _inc_terms(self, group, gc, idx, bits, patches, types):
+        """Terms of the incremental mode for ``patches`` (shape ``(k,)``) at
+        patch indices ``idx`` and bits ``bits``, each ``amp(idx_p after the
+        flip) - amp(idx_p)``: the flip of every site of the patch ``(k, m)``
+        and the flip of every operator edge touching it ``(k, n_edges_max)``
+        (0 at padding); None when the operator has no site / edge flips."""
+        ip = idx[patches][:, None]
+        t = types[:, None]
+        y0 = gc.amp_full[t, ip]
+        site = edge = None
+        if gc.inc_site.shape[0] > 0:
+            sign = 1 - 2 * bits[group.clusters[patches]]
+            site = gc.amp_full[t, ip + sign * group.powers[None, :]] - y0
+        if gc.inc_edge.shape[1] > 0:
+            new = (ip + (1 - 2 * bits[gc.inc_edge_si[patches]]) * gc.inc_edge_pi[patches]
+                   + (1 - 2 * bits[gc.inc_edge_sj[patches]]) * gc.inc_edge_pj[patches])
+            edge = gc.amp_full[t, new] - y0
+        return site, edge
+
+    @staticmethod
+    def _require_inc_cache(cache):
+        if not isinstance(cache, ClusterCPSCache) or cache.groups[0].inc_site is None:
+            raise ValueError(
+                "the incremental mode of ClusterCPS needs the cache that "
+                "build_cache(hamiltonian) returns for a guide with incremental=True")
+
+    def init_state(self, config, cache=None):
+        """The per-walker state of the incremental mode for the operator
+        ``cache`` was built for: ``(patch indices per group, site-flip
+        log-ratios (N,) or (0,), edge-flip log-ratios (n_edges,) or (0,))``
+        of ``config``."""
+        self._require_inc_cache(cache)
+        bits = (jnp.asarray(config).astype(jnp.int32) + 1) >> 1
+        g0 = cache.groups[0]
+        n_site = g0.site_patch.shape[0] if g0.inc_site.shape[0] > 0 else 0
+        dsite = jnp.zeros((n_site,), self.dtype)
+        dedge = jnp.zeros((g0.pair_patch.shape[0],), self.dtype)
+        idxs = []
+        for group, gc in zip(self.groups, cache.groups):
+            idx = self._group_patch_indices(group, config)
+            idxs.append(idx)
+            site, edge = self._inc_terms(group, gc, idx, bits, jnp.arange(group.n_patches),
+                                         group.cluster_type)
+            if site is not None:
+                dsite = dsite.at[group.clusters].add(site.astype(self.dtype))
+            if edge is not None:
+                dedge = dedge.at[gc.inc_edge].add(edge.astype(self.dtype))
+        return tuple(idxs), dsite, dedge
+
+    def update_state(self, state, config, sites, deltas, cache=None):
+        """``state`` after the move that adds ``deltas`` (+-2 or 0) to
+        ``sites`` (shape ``(2,)`` each, as ``hamiltonian.move`` returns) of
+        ``config``: for each moved site the terms of the patches containing
+        it are evaluated before and after its flip, and the difference is
+        added to the ratios of their sites and edges."""
+        self._require_inc_cache(cache)
+        idxs, dsite, dedge = state
+        idxs = list(idxs)
+        x = jnp.asarray(config).astype(jnp.int32)
+        d = jnp.asarray(deltas).astype(jnp.int32)
+        # without edge flips the second slot of a move is always empty
+        slots = (0, 1) if dedge.shape[0] > 0 else (0,)
+        for a in slots:
+            site, db = sites[a], d[a] // 2
+            bits = (x + 1) >> 1
+            x_new = x.at[site].add(d[a])
+            bits_new = (x_new + 1) >> 1
+            for g, (group, gc) in enumerate(zip(self.groups, cache.groups)):
+                patches, typ, pw = gc.site_patch[site], gc.site_type[site], gc.site_pow[site]
+                valid = (pw > 0)[:, None]          # padding rows repeat patch 0
+                s_old, e_old = self._inc_terms(group, gc, idxs[g], bits, patches, typ)
+                idxs[g] = idxs[g].at[patches].add(db * pw)
+                s_new, e_new = self._inc_terms(group, gc, idxs[g], bits_new, patches, typ)
+                if s_old is not None:
+                    dsite = dsite.at[group.clusters[patches]].add(
+                        jnp.where(valid, s_new - s_old, 0).astype(self.dtype))
+                if e_old is not None:
+                    dedge = dedge.at[gc.inc_edge[patches]].add(
+                        jnp.where(valid, e_new - e_old, 0).astype(self.dtype))
+            x = x_new
+        return tuple(idxs), dsite, dedge
+
+    def log_diff_from_operator(self, config, op, cache=None, state=None):
         """Log-amplitude ratios in the SpinHalf transition layout.
 
         Layout matches ``op.get_rates``: ``[diag (=0), n_hx site flips,
@@ -544,9 +685,16 @@ class ClusterCPS:
         successor configuration; with ``cache=None`` the successors are built
         via ``op.get_rates(config, return_configs=True)``.  ``op`` must expose
         the SpinHalf layout either way; any other operator raises
-        ``TypeError``.
+        ``TypeError``.  ``state`` is the walker's state of the incremental
+        mode (:meth:`init_state` / :meth:`update_state`) for ``op``; the
+        ratios are then read from it.
         """
         require_spin_half_layout(op, type(self).__name__)
+        if state is not None:
+            _, dsite, dedge = state
+            if dsite.shape[0] == op.n_hx_static and dedge.shape[0] == op.n_jpm_static:
+                return jnp.concatenate([jnp.zeros((1,), self.dtype), dsite, dedge])
+            # the state of another operator: computed below as without one
         if cache is None:
             _, new_configs = op.get_rates(config, return_configs=True)
             return self.log_diff_from_configs(config, new_configs)
@@ -627,6 +775,8 @@ class ClusterCPS:
                 "N": self.N,
                 "n_params": self.n_params,
             }
+            if self.incremental:     # only when set: default files are unchanged
+                base["incremental"] = 1
             base.update(attrs)
             write_attrs(root, base)
 
@@ -650,7 +800,8 @@ class ClusterCPS:
                 }
                 specs.append(spec)
                 amplitudes.append(np.asarray(g["amplitudes"][()]))
-        return cls(specs, amplitudes=amplitudes, dtype=dtype)
+            incremental = bool(int(root.attrs.get("incremental", 0)))
+        return cls(specs, amplitudes=amplitudes, dtype=dtype, incremental=incremental)
 
 
 # ── pytree registration ──────────────────────────────────────────────────────
@@ -671,11 +822,13 @@ def _ccpsmulti_flatten(obj):
     static = tuple((g.use_parity, g.n_patches, g.m, g.n_types, g.M)
                    for g in obj.groups)
     aux = (obj.dtype, obj.n_groups, obj.N, autos_keys, static)
+    if obj.incremental:      # only when set: a default guide keeps its tree and content hash
+        aux = aux + (True,)
     return children, aux
 
 
 def _ccpsmulti_unflatten(aux, children):
-    dtype, n_groups, N, autos_keys, static = aux
+    dtype, n_groups, N, autos_keys, static = aux[:5]
     groups = []
     for arrs, akey, st in zip(children, autos_keys, static):
         nbh, amp, nty, i2p, p2r, powers = arrs
@@ -693,6 +846,7 @@ def _ccpsmulti_unflatten(aux, children):
     o = object.__new__(ClusterCPS)
     o.groups   = tuple(groups)
     o.dtype    = dtype
+    o.incremental = len(aux) > 5
     o.n_groups = n_groups
     o.N        = N
     o.seed     = None     # not a pytree field; only the constructed guide knows it

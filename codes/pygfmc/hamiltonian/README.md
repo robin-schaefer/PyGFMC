@@ -57,7 +57,7 @@ hashable, so never put raw arrays there.
 | `diagonal_weight(config)` | diagonal measurement operators (`diag_operators`); a diagonal observable needs **only** this method. May return a scalar or a vector. |
 | `N`, `local_hilbert_space` | defaults for `exact_diagonalization` and the `ExactGroundState` guide, which index the basis as a digit string in `local_hilbert_space` order (site 0 most significant) |
 | `d` | local Hilbert-space dimension; when present, `exact_diagonalization` cross-checks it against `len(local_hilbert_space)` (as it checks `N`) and raises on a mismatch (`Spin` provides it) |
-| `move(config, idx)` | the sites changed by transition `idx` and their increments, `(sites, deltas)` of shape `(2,)` each, with `generate_state(config, idx) == config.at[sites].add(deltas)`; needed only by a guide in the incremental mode (`Spin` and `BoseHubbard` provide it) |
+| `move(config, idx)` | the sites changed by transition `idx` and their increments, `(sites, deltas)` of shape `(2,)` each, with `generate_state(config, idx) == config.at[sites].add(deltas)`; needed only by a guide in the incremental mode (`Spin`, `BoseHubbard` <span style="color:red">and `SpinHalf`</span> provide it) |
 
 ### Sign conventions
 

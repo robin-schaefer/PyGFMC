@@ -404,6 +404,31 @@ class SpinHalf(NamedTuple):
         # Return config if diagonal (idx == 0), else return flipped
         return jnp.where(idx == 0, config, flipped)
 
+    def move(self, config, idx):
+        """The sites changed by transition ``idx`` and their increments,
+        ``(sites, deltas)`` of shape ``(2,)`` each: a site flip repeats its
+        site with increment 0 in the second slot, an edge flip names both
+        sites, and the diagonal ``idx == 0`` gives zero increments;
+        ``generate_state`` is ``config`` with ``deltas`` added at ``sites``.
+        Lets a guide update per-walker state after a move (see
+        :class:`pygfmc.Guide`)."""
+        n_hx, n_e = self.n_hx_static, self.n_jpm_static
+        off = idx - 1
+        is_site = (off >= 0) & (off < n_hx)
+        is_edge = (off >= n_hx) & (off < n_hx + n_e)
+        k = jnp.clip(off, 0, max(n_hx - 1, 0)).astype(jnp.int32)
+        if n_e > 0:
+            e = jnp.clip(off - n_hx, 0, n_e - 1)
+            ei, ej = self.edge_i[e].astype(jnp.int32), self.edge_j[e].astype(jnp.int32)
+        else:
+            is_edge = jnp.zeros((), bool)
+            ei = ej = jnp.zeros((), jnp.int32)
+        site_i = jnp.where(is_site, k, jnp.where(is_edge, ei, 0))
+        site_j = jnp.where(is_site, k, jnp.where(is_edge, ej, 0))
+        d_i = jnp.where(is_site | is_edge, -2 * config[site_i], 0).astype(config.dtype)
+        d_j = jnp.where(is_edge, -2 * config[site_j], 0).astype(config.dtype)
+        return jnp.stack([site_i, site_j]), jnp.stack([d_i, d_j])
+
     @property
     def local_hilbert_space(self):
         """Per-site values, ordered so that position i is basis digit i.

@@ -105,7 +105,9 @@ counted from the start of the chain, so that rounding cannot accumulate and
 a split run reproduces a contiguous one. `JastrowSpin` and `JastrowBoseHubbard` keep their weighted
 neighbour sums this way (constructor flag `incremental=True`): a rate
 evaluation then costs the gathers at the moved sites instead of a sum over all
-pairs. A run in this mode is not bit-identical to the same run without it.
+pairs. <span style="color:red">`ClusterCPS` (same flag) keeps the cluster indices and the
+log-ratios of all site and edge flips, and after a move re-evaluates only the
+clusters containing a moved site.</span> A run in this mode is not bit-identical to the same run without it.
 
 Further conventions:
 
@@ -337,7 +339,7 @@ indices by arithmetic (`idx ± 2^slot`) without building any successor
 configuration.
 
 - **`ClusterCPS(groups, amplitudes=None, init='zero', seed=None,
-  dtype=jnp.float32)`**: `groups` (required) is a list of group specs, each
+  dtype=jnp.float32<span style="color:red">, incremental=False</span>)`**: `groups` (required) is a list of group specs, each
   either the list `[clusters, symmetries, parity]` (all three required;
   `symmetries` may be `None`) or a dict
 
@@ -364,14 +366,28 @@ configuration.
   ```
 
   - `log_psi(configs, cache=None)`: `(N,)` or `(..., N)` input.
-  - `log_diff_from_operator(config, op, cache=None)`: SpinHalf layout;
-    index arithmetic with a cache, successor materialisation without.
+  - `log_diff_from_operator(config, op, cache=None<span style="color:red">, state=None</span>)`: SpinHalf layout;
+    index arithmetic with a cache, successor materialisation without<span style="color:red">; read
+    from `state` in the incremental mode</span>.
   - `log_diff_from_configs(config, new_configs, cache=None)`.
   - `build_cache(op)`: `ClusterCPSCache` (one `ClusterCPSGroupCache` per
     group). It bakes in the current amplitudes; rebuild after changing them.
   - `save(path, group='cps', **attrs)` / `load(path, group='cps',
     dtype=...)`: nested per-group HDF5 layout (one `group_<i>` subgroup per
     cluster group); `load` reads exactly what `save` writes.
+  - <span style="color:red">`incremental=True` (needs `hamiltonian.move`; `SpinHalf` provides it):
+    `init_state(config, cache)` / `update_state(state, config, sites, deltas,
+    cache)` keep per walker `(cluster indices per group, site-flip log-ratios,
+    edge-flip log-ratios)` for the operator the cache was built for. A move
+    re-evaluates only the clusters containing a moved site, before and after
+    the flip, and adds the difference to the ratios of their sites and edges;
+    a rate evaluation then reads the ratios instead of recomputing all cluster
+    indices and all ratios (CPU, 3x3 clusters on an L x L square lattice:
+    transverse-field Ising 1.6x per GFMC step at L = 8, 2.3x at L = 16; XXZ
+    0.9x at L = 8, 1.5x at L = 16). The `inc_*` fields of
+    `ClusterCPSGroupCache` are built only in this mode; a default guide keeps
+    its pytree, content hash, cache and HDF5 file, and its runs are
+    bit-identical to before.</span>
 - **`ClusterCPSGroup`**, **`ClusterCPSGroupCache`**, **`ClusterCPSCache`**: named tuples holding one
   group's arrays, one group's cache, and the full cache.
 
